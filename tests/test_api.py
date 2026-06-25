@@ -2,7 +2,8 @@
 API Client Tests
 =================
 
-Unit tests for read_access_token() and fetch_usage().
+Unit tests for the API client: credential reading, access-token expiry
+detection, and the usage/profile fetchers.
 """
 from __future__ import annotations
 
@@ -12,7 +13,9 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from usage_monitor_for_claude.api import API_URL_USAGE, _extract_server_message, _parse_retry_after, fetch_usage, read_access_token
+from usage_monitor_for_claude.api import (
+    API_URL_USAGE, _access_token_expired, _extract_server_message, _parse_retry_after, fetch_profile, fetch_usage, read_access_token,
+)
 from usage_monitor_for_claude.i18n import LOCALE_DIR
 
 EN = json.loads((LOCALE_DIR / 'en.json').read_text(encoding='utf-8'))
@@ -122,12 +125,30 @@ class TestReadAccessToken(unittest.TestCase):
             with patch('usage_monitor_for_claude.api.CLAUDE_CREDENTIALS', creds_file):
                 self.assertIsNone(read_access_token())
 
+    def test_non_dict_json_returns_none(self):
+        """Top-level JSON that is not an object returns None."""
+        with TemporaryDirectory() as tmp:
+            creds_file = Path(tmp) / 'creds.json'
+            creds_file.write_text('[1, 2, 3]')
+            with patch('usage_monitor_for_claude.api.CLAUDE_CREDENTIALS', creds_file):
+                self.assertIsNone(read_access_token())
+
+    def test_unreadable_file_returns_none(self):
+        """An unreadable credentials file (OSError on read) returns None."""
+        with TemporaryDirectory() as tmp:
+            creds_file = Path(tmp) / 'creds.json'
+            creds_file.write_text('{}')
+            with patch('usage_monitor_for_claude.api.CLAUDE_CREDENTIALS', creds_file):
+                with patch.object(Path, 'read_text', side_effect=OSError('locked')):
+                    self.assertIsNone(read_access_token())
+
 
 # ---------------------------------------------------------------------------
 # fetch_usage
 # ---------------------------------------------------------------------------
 
 @patch('usage_monitor_for_claude.api.T', EN)
+@patch('usage_monitor_for_claude.api._access_token_expired', lambda: False)
 class TestFetchUsage(unittest.TestCase):
     """Tests for fetch_usage()."""
 
@@ -263,6 +284,7 @@ class TestFetchUsage(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 @patch('usage_monitor_for_claude.api.T', EN)
+@patch('usage_monitor_for_claude.api._access_token_expired', lambda: False)
 class TestFetchUsageRateLimit(unittest.TestCase):
     """Tests for HTTP 429 rate-limit handling in fetch_usage()."""
 
@@ -346,6 +368,146 @@ class TestFetchUsageRateLimit(unittest.TestCase):
         result = fetch_usage()
 
         self.assertEqual(result['server_message'], 'Internal server error')
+
+
+# ---------------------------------------------------------------------------
+# Expired-token short circuit
+# ---------------------------------------------------------------------------
+
+@patch('usage_monitor_for_claude.api.T', EN)
+class TestFetchExpiredToken(unittest.TestCase):
+    """Tests that a locally-expired token short-circuits before any request."""
+
+    @patch('usage_monitor_for_claude.api.requests.get')
+    @patch('usage_monitor_for_claude.api._access_token_expired', return_value=True)
+    @patch('usage_monitor_for_claude.api.api_headers', return_value={'Authorization': 'Bearer test'})
+    def test_usage_returns_auth_error_without_request(self, _mock_headers, _mock_expired, mock_get):
+        """fetch_usage() reports an auth error and skips the network call when the token is expired."""
+        result = fetch_usage()
+
+        self.assertEqual(result['error'], EN['auth_expired'])
+        self.assertTrue(result['auth_error'])
+        mock_get.assert_not_called()
+
+    @patch('usage_monitor_for_claude.api.requests.get')
+    @patch('usage_monitor_for_claude.api._access_token_expired', return_value=False)
+    @patch('usage_monitor_for_claude.api.api_headers', return_value={'Authorization': 'Bearer test'})
+    def test_usage_proceeds_when_not_expired(self, _mock_headers, _mock_expired, mock_get):
+        """fetch_usage() performs the request normally when the token is not expired."""
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {'five_hour': {'utilization': 10.0}}
+        mock_get.return_value = mock_resp
+
+        result = fetch_usage()
+
+        self.assertEqual(result, {'five_hour': {'utilization': 10.0}})
+        mock_get.assert_called_once()
+
+    @patch('usage_monitor_for_claude.api.requests.get')
+    @patch('usage_monitor_for_claude.api._access_token_expired', return_value=True)
+    @patch('usage_monitor_for_claude.api.api_headers', return_value={'Authorization': 'Bearer test'})
+    def test_profile_returns_none_without_request(self, _mock_headers, _mock_expired, mock_get):
+        """fetch_profile() returns None and skips the network call when the token is expired."""
+        result = fetch_profile()
+
+        self.assertIsNone(result)
+        mock_get.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# _access_token_expired
+# ---------------------------------------------------------------------------
+
+class TestAccessTokenExpired(unittest.TestCase):
+    """Tests for _access_token_expired()."""
+
+    def _patch_oauth(self, oauth):
+        """Patch the credentials file to contain the given claudeAiOauth block."""
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        creds_file = Path(tmp.name) / 'creds.json'
+        creds_file.write_text(json.dumps({'claudeAiOauth': oauth}))
+        return patch('usage_monitor_for_claude.api.CLAUDE_CREDENTIALS', creds_file)
+
+    @patch('usage_monitor_for_claude.api.time')
+    def test_past_expiry_is_expired(self, mock_time):
+        """expiresAt in the past returns True."""
+        mock_time.time.return_value = 1_700_000_000.0
+        with self._patch_oauth({'accessToken': 'x', 'expiresAt': 1_699_996_400_000}):  # 1h before now
+            self.assertTrue(_access_token_expired())
+
+    @patch('usage_monitor_for_claude.api.time')
+    def test_future_expiry_is_not_expired(self, mock_time):
+        """expiresAt in the future returns False."""
+        mock_time.time.return_value = 1_700_000_000.0
+        with self._patch_oauth({'accessToken': 'x', 'expiresAt': 1_700_003_600_000}):  # 1h after now
+            self.assertFalse(_access_token_expired())
+
+    def test_missing_expires_at_is_not_expired(self):
+        """Absent expiresAt field returns False (server stays authoritative)."""
+        with self._patch_oauth({'accessToken': 'x'}):
+            self.assertFalse(_access_token_expired())
+
+    def test_non_numeric_expires_at_is_not_expired(self):
+        """Non-numeric expiresAt returns False."""
+        with self._patch_oauth({'accessToken': 'x', 'expiresAt': 'soon'}):
+            self.assertFalse(_access_token_expired())
+
+    @patch('usage_monitor_for_claude.api.time')
+    def test_seconds_scale_value_is_not_expired(self, mock_time):
+        """A seconds-scale (or 0) expiresAt is ignored rather than read as long-expired."""
+        mock_time.time.return_value = 1_700_000_000.0
+        with self._patch_oauth({'accessToken': 'x', 'expiresAt': 1_700_000_000}):  # seconds, not ms
+            self.assertFalse(_access_token_expired())
+        with self._patch_oauth({'accessToken': 'x', 'expiresAt': 0}):
+            self.assertFalse(_access_token_expired())
+
+    def test_missing_file_is_not_expired(self):
+        """Missing credentials file returns False."""
+        with TemporaryDirectory() as tmp:
+            fake_path = Path(tmp) / 'nonexistent.json'
+            with patch('usage_monitor_for_claude.api.CLAUDE_CREDENTIALS', fake_path):
+                self.assertFalse(_access_token_expired())
+
+    def test_malformed_json_is_not_expired(self):
+        """Malformed credentials file returns False."""
+        with TemporaryDirectory() as tmp:
+            creds_file = Path(tmp) / 'creds.json'
+            creds_file.write_text('not json')
+            with patch('usage_monitor_for_claude.api.CLAUDE_CREDENTIALS', creds_file):
+                self.assertFalse(_access_token_expired())
+
+    def test_unreadable_file_is_not_expired(self):
+        """An unreadable credentials file (OSError on read) is treated as not expired."""
+        with TemporaryDirectory() as tmp:
+            creds_file = Path(tmp) / 'creds.json'
+            creds_file.write_text('{}')
+            with patch('usage_monitor_for_claude.api.CLAUDE_CREDENTIALS', creds_file):
+                with patch.object(Path, 'read_text', side_effect=OSError('locked')):
+                    self.assertFalse(_access_token_expired())
+
+    def test_bool_expires_at_is_not_expired(self):
+        """A boolean expiresAt is treated as implausible, not as long-expired."""
+        with self._patch_oauth({'accessToken': 'x', 'expiresAt': True}):
+            self.assertFalse(_access_token_expired())
+        with self._patch_oauth({'accessToken': 'x', 'expiresAt': False}):
+            self.assertFalse(_access_token_expired())
+
+    @patch('usage_monitor_for_claude.api.time')
+    def test_boundary_equal_to_now_is_expired(self, mock_time):
+        """expiresAt exactly equal to now counts as expired (locks in the <= boundary)."""
+        mock_time.time.return_value = 1_700_000_000.0
+        with self._patch_oauth({'accessToken': 'x', 'expiresAt': 1_700_000_000_000}):
+            self.assertTrue(_access_token_expired())
+
+    @patch('usage_monitor_for_claude.api.time')
+    def test_float_expiry_is_compared(self, mock_time):
+        """Float expiresAt values are compared correctly on both sides of now."""
+        mock_time.time.return_value = 1_700_000_000.0
+        with self._patch_oauth({'accessToken': 'x', 'expiresAt': 1_699_999_999_999.5}):
+            self.assertTrue(_access_token_expired())
+        with self._patch_oauth({'accessToken': 'x', 'expiresAt': 1_700_000_000_000.5}):
+            self.assertFalse(_access_token_expired())
 
 
 # ---------------------------------------------------------------------------

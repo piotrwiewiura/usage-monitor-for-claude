@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -31,14 +32,7 @@ _FALLBACK_USER_AGENT = 'claude-code/2.1.85'
 
 def read_access_token() -> str | None:
     """Read the current access token from the Claude credentials file."""
-    if not CLAUDE_CREDENTIALS.exists():
-        return None
-
-    try:
-        creds = json.loads(CLAUDE_CREDENTIALS.read_text())
-        return creds.get('claudeAiOauth', {}).get('accessToken') or None
-    except (json.JSONDecodeError, KeyError):
-        return None
+    return _read_oauth().get('accessToken') or None
 
 
 def api_headers() -> dict[str, str] | None:
@@ -60,6 +54,12 @@ def fetch_usage() -> dict[str, Any]:
     headers = api_headers()
     if not headers:
         return {'error': T['no_token']}
+
+    # An expired token is rejected with HTTP 401, but the API masks repeated
+    # rejected requests as HTTP 429 - which the caller would treat as throttling
+    # and never refresh. Report it as an auth error so the token gets renewed.
+    if _access_token_expired():
+        return {'error': T['auth_expired'], 'auth_error': True}
 
     try:
         resp = requests.get(API_URL_USAGE, headers=headers, timeout=10)
@@ -94,6 +94,9 @@ def fetch_profile() -> dict[str, Any] | None:
     if not headers:
         return None
 
+    if _access_token_expired():
+        return None
+
     try:
         resp = requests.get(API_URL_PROFILE, headers=headers, timeout=10)
         resp.raise_for_status()
@@ -103,6 +106,50 @@ def fetch_profile() -> dict[str, Any] | None:
 
 
 # Helpers
+
+
+def _read_oauth() -> dict[str, Any]:
+    """Read and parse the ``claudeAiOauth`` block from the credentials file.
+
+    Returns an empty dict when the file is missing, unreadable, or malformed,
+    so callers can chain ``.get(...)`` without their own error handling.
+    """
+    if not CLAUDE_CREDENTIALS.exists():
+        return {}
+
+    try:
+        data = json.loads(CLAUDE_CREDENTIALS.read_text())
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+    oauth = data.get('claudeAiOauth') if isinstance(data, dict) else None
+
+    return oauth if isinstance(oauth, dict) else {}
+
+
+def _access_token_expired() -> bool:
+    """Return whether the stored access token has passed its expiry time.
+
+    Reads the ``expiresAt`` timestamp (Unix epoch milliseconds) that Claude
+    Code writes next to the access token.  Returns ``False`` when the value is
+    missing, non-numeric, or implausibly small, so only a clearly-elapsed
+    expiry counts as expired and any doubtful reading lets the request proceed
+    with the server as the authority.
+
+    The comparison uses the local system clock, matching how Claude Code
+    itself decides when to refresh.  A clock running ahead of the server by
+    more than the token's lifetime could read a server-valid token as expired.
+    """
+    expires_at_ms = _read_oauth().get('expiresAt')
+    if not isinstance(expires_at_ms, (int, float)):
+        return False
+
+    # Reject 0/seconds-scale values that would otherwise read as long expired
+    # and force a needless refresh on every poll.  1e12 ms is the year 2001.
+    if expires_at_ms < 1_000_000_000_000:
+        return False
+
+    return expires_at_ms <= time.time() * 1000
 
 
 def _user_agent() -> str:
